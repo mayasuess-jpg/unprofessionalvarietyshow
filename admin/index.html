@@ -882,7 +882,7 @@ body.admin-mode{padding-top:48px}
         + Upload Video
         <input type="file" accept="video/*" style="display:none" onchange="handleVideoUpload(this)">
       </label>
-      <span style="font-size:0.65rem;color:rgba(245,240,230,0.3);margin-left:8px">Compresses before upload</span>
+      <span style="font-size:0.65rem;color:rgba(245,240,230,0.3);margin-left:8px">MP4 under 25 MB</span>
     </div>
     <div id="videoCompressStatus" style="display:none;margin-top:8px;padding:8px 12px;background:rgba(245,240,230,0.03);font-size:0.75rem;color:rgba(245,240,230,0.5)"></div>
   </div>
@@ -1691,155 +1691,107 @@ function loadVimeoThumb(i, vimeoId) {
 }
 function addVideo() { editorVideos.push({ src: '', vimeoId: '', title: '', thumb: '', alt: '' }); renderVideoList(); }
 
-// Video upload with client-side compression
+// Video upload: her own finished MP4 (under 25 MB), no converting.
+// The file goes to the site as soon as she picks it; the video joins the show only once the file is there.
 var pendingVideoFiles = {}; // path -> base64 (kept in memory only, not localStorage)
+var MAX_VIDEO_MB = 25;
 
 function handleVideoUpload(input) {
   if (!input.files || !input.files.length) return;
   var file = input.files[0];
+  input.value = '';
   var statusEl = document.getElementById('videoCompressStatus');
   statusEl.style.display = 'block';
-  statusEl.textContent = 'Loading video... (' + (file.size / 1048576).toFixed(1) + 'MB original)';
 
-  var MAX_WIDTH = 720;
-  var MAX_HEIGHT = 720;
-  var TARGET_BITRATE = 1000000; // 1 Mbps
-  var MAX_DURATION = 120; // 2 min max
+  var sizeMB = file.size / 1048576;
+  var isMp4 = /\.mp4$/i.test(file.name) || file.type === 'video/mp4';
+  if (!isMp4 || sizeMB >= MAX_VIDEO_MB) {
+    statusEl.textContent = 'This file is ' + sizeMB.toFixed(1) + ' MB. Needs MP4 under ' + MAX_VIDEO_MB + ' MB.';
+    return;
+  }
+  var token = localStorage.getItem('upvs-gh-token');
+  if (!token) {
+    statusEl.style.display = 'none';
+    document.getElementById('tokenSetup').classList.add('active');
+    return;
+  }
 
+  var baseName = file.name.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]/g, '_');
+  var path = 'img/ig-videos/' + baseName + '.mp4';
+  var thumbPath = 'img/ig-videos/' + baseName + '-thumb.jpg';
+  statusEl.textContent = 'Loading video...';
+
+  var objUrl = URL.createObjectURL(file);
   var video = document.createElement('video');
-  // Not muted: the audio is routed into the recording (and NOT to the speakers) below.
-  // If audio capture fails, it is muted again so nothing plays out loud.
-  video.muted = false;
-  video.volume = 1;
+  video.muted = true;
   video.playsInline = true;
   video.preload = 'auto';
 
-  video.onloadedmetadata = function() {
-    var dur = Math.min(video.duration, MAX_DURATION);
-    var w = video.videoWidth, h = video.videoHeight;
-    if (w > MAX_WIDTH) { h = Math.round(h * MAX_WIDTH / w); w = MAX_WIDTH; }
-    if (h > MAX_HEIGHT) { w = Math.round(w * MAX_HEIGHT / h); h = MAX_HEIGHT; }
-    w = w - (w % 2); h = h - (h % 2);
-    if (w < 2 || h < 2) { statusEl.textContent = 'Video too small'; return; }
-
-    statusEl.textContent = 'Preparing ' + w + 'x' + h + ' (' + dur.toFixed(1) + 's)...';
-
-    var canvas = document.createElement('canvas');
-    canvas.width = w; canvas.height = h;
-    var ctx = canvas.getContext('2d');
-
-    // Find supported mime type
-    var mimeType = '';
-    var tryTypes = ['video/mp4;codecs=avc1.42E01E,mp4a.40.2','video/mp4;codecs=avc1,mp4a.40.2','video/mp4','video/webm;codecs=vp8,opus','video/webm;codecs=vp9,opus','video/webm;codecs=vp8','video/webm'];
-    for (var ti = 0; ti < tryTypes.length; ti++) {
-      if (MediaRecorder.isTypeSupported(tryTypes[ti])) { mimeType = tryTypes[ti]; break; }
-    }
-    if (!mimeType) { statusEl.textContent = 'Browser does not support video recording. Use Chrome or Edge.'; return; }
-
-    var baseName = file.name.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]/g, '_');
-    var ext = mimeType.indexOf('mp4') >= 0 ? 'mp4' : 'webm';
-    var path = 'img/ig-videos/' + baseName + '-compressed.' + ext;
-    var thumbPath = 'img/ig-videos/' + baseName + '-thumb.jpg';
-
-    // Draw first frame for thumbnail, then start recording
-    video.currentTime = 0;
-    video.onseeked = function() {
-      // Draw first frame
-      ctx.drawImage(video, 0, 0, w, h);
-
-      var stream = canvas.captureStream(0); // manual frame push (video frames only)
-
-      // Capture the video's sound and add it to the recording.
-      // The audio goes only to the recorder, not to the speakers.
-      var audioCtx = null, hasAudio = false;
-      var recStream = stream;
-      try {
-        var AC = window.AudioContext || window.webkitAudioContext;
-        audioCtx = new AC();
-        if (audioCtx.state === 'suspended') audioCtx.resume();
-        var srcNode = audioCtx.createMediaElementSource(video);
-        var dest = audioCtx.createMediaStreamDestination();
-        srcNode.connect(dest);
-        var audioTracks = dest.stream.getAudioTracks();
-        if (audioTracks.length) {
-          recStream = new MediaStream(stream.getVideoTracks().concat(audioTracks));
-          hasAudio = true;
-        }
-      } catch (audioErr) {
-        console.warn('Audio capture unavailable, recording video only:', audioErr);
-        video.muted = true; // nothing should play out loud
-      }
-      var recOpts = { mimeType: mimeType, videoBitsPerSecond: TARGET_BITRATE };
-      if (hasAudio) recOpts.audioBitsPerSecond = 128000;
-      var recorder = new MediaRecorder(recStream, recOpts);
-      var chunks = [];
-      var thumbDataUrl = '';
-      recorder.ondataavailable = function(e) { if (e.data.size > 0) chunks.push(e.data); };
-
-      recorder.onstop = function() {
-        var blob = new Blob(chunks, { type: mimeType });
-        var sizeMB = (blob.size / 1048576).toFixed(1);
-        statusEl.textContent = 'Done: ' + sizeMB + 'MB (was ' + (file.size / 1048576).toFixed(1) + 'MB)' + (hasAudio ? ', with audio' : ' - WARNING: audio could not be captured, video is silent');
-        if (audioCtx) { try { audioCtx.close(); } catch (e) {} }
-
-        // Stage thumbnail
-        if (thumbDataUrl) {
-          var thumbB64 = thumbDataUrl.split(',')[1];
-          pendingFiles[thumbPath] = thumbB64;
-          localPreviews[thumbPath] = thumbDataUrl;
-          savePendingFiles();
-        }
-
-        // Store compressed video in memory
-        var reader2 = new FileReader();
-        reader2.onload = function() {
-          var b64 = reader2.result.split(',')[1];
-          pendingVideoFiles[path] = b64;
-          localPreviews[path] = reader2.result;
-          editorVideos.push({ src: path, vimeoId: '', title: file.name.replace(/\.[^.]+$/, ''), thumb: thumbPath, alt: '' });
-          renderVideoList();
-          toast('Video compressed: ' + sizeMB + 'MB');
-        };
-        reader2.readAsDataURL(blob);
-      };
-
-      // Start recording, then play
-      recorder.start(100); // collect data every 100ms
-      video.play().then(function() {
-        function drawFrame() {
-          if (video.paused || video.ended || video.currentTime >= dur) {
-            recorder.stop();
-            video.pause();
-            URL.revokeObjectURL(video.src);
-            return;
-          }
-          ctx.drawImage(video, 0, 0, w, h);
-          // Request a frame on the capture stream
-          if (stream.getVideoTracks()[0].requestFrame) stream.getVideoTracks()[0].requestFrame();
-          // Capture thumbnail at ~1s
-          if (!thumbDataUrl && video.currentTime >= 1) {
-            thumbDataUrl = canvas.toDataURL('image/jpeg', 0.8);
-          }
-          var pct = Math.min(100, Math.round((video.currentTime / dur) * 100));
-          statusEl.textContent = 'Compressing... ' + pct + '% (' + w + 'x' + h + ', ' + dur.toFixed(0) + 's)';
-          requestAnimationFrame(drawFrame);
-        }
-        requestAnimationFrame(drawFrame);
+  function sendFiles(thumbB64) {
+    var reader = new FileReader();
+    reader.onload = function() {
+      var files = {};
+      files[path] = reader.result.split(',')[1];
+      if (thumbB64) files[thumbPath] = thumbB64;
+      statusEl.textContent = 'Uploading video 1/1: ' + path.split('/').pop() + ' (' + sizeMB.toFixed(1) + 'MB)';
+      commitFilesNow(files, token).then(function() {
+        editorVideos.push({ src: path, vimeoId: '', title: file.name.replace(/\.[^.]+$/, ''), thumb: thumbB64 ? thumbPath : '', alt: '' });
+        renderVideoList();
+        statusEl.style.display = 'none';
       }).catch(function(err) {
-        statusEl.textContent = 'Playback failed: ' + err.message;
-        recorder.stop();
+        statusEl.textContent = 'Publish failed: ' + err.message;
       });
-
-      video.onseeked = null; // clean up
     };
-  };
+    reader.readAsDataURL(file);
+  }
 
+  video.onloadedmetadata = function() {
+    var w = video.videoWidth, h = video.videoHeight;
+    if (!w || !h) { URL.revokeObjectURL(objUrl); statusEl.textContent = 'Error loading video. Try a different format.'; return; }
+    if (w > 720) { h = Math.round(h * 720 / w); w = 720; }
+    if (h > 720) { w = Math.round(w * 720 / h); h = 720; }
+    video.onseeked = function() {
+      video.onseeked = null;
+      var thumbB64 = '';
+      try {
+        var canvas = document.createElement('canvas');
+        canvas.width = w; canvas.height = h;
+        canvas.getContext('2d').drawImage(video, 0, 0, w, h);
+        thumbB64 = canvas.toDataURL('image/jpeg', 0.8).split(',')[1];
+      } catch (e) { thumbB64 = ''; }
+      URL.revokeObjectURL(objUrl);
+      sendFiles(thumbB64);
+    };
+    var d = video.duration;
+    video.currentTime = (isFinite(d) && d > 0) ? Math.min(1, d / 2) : 0;
+  };
   video.onerror = function() {
+    URL.revokeObjectURL(objUrl);
     statusEl.textContent = 'Error loading video. Try a different format.';
   };
+  video.src = objUrl;
+}
 
-  video.src = URL.createObjectURL(file);
-  input.value = '';
+// Send files to the site in one commit right away (rebuilt on the newest version if the site moved meanwhile)
+async function commitFilesNow(files, token) {
+  var repo = '/repos/mayasuess-jpg/unprofessionalvarietyshow';
+  var treeItems = [];
+  for (var p in files) {
+    var blobRes = await ghApi('POST', repo + '/git/blobs', { content: files[p], encoding: 'base64' }, token);
+    treeItems.push({ path: p, mode: '100644', type: 'blob', sha: blobRes.sha });
+  }
+  for (var attempt = 0; attempt < 2; attempt++) {
+    var refRes = await ghApi('GET', repo + '/git/ref/heads/main', null, token);
+    var parentRes = await ghApi('GET', repo + '/git/commits/' + refRes.object.sha, null, token);
+    var treeRes = await ghApi('POST', repo + '/git/trees', { base_tree: parentRes.tree.sha, tree: treeItems }, token);
+    var commitRes = await ghApi('POST', repo + '/git/commits', { message: 'Update UPVS content via admin', tree: treeRes.sha, parents: [refRes.object.sha] }, token);
+    try {
+      await ghApi('PATCH', repo + '/git/refs/heads/main', { sha: commitRes.sha }, token);
+      return;
+    } catch (e) {
+      if (attempt > 0 || !e.message || e.message.indexOf('fast forward') < 0) throw e;
+    }
+  }
 }
 
 /* Custom Sections */
